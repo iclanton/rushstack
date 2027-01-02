@@ -41,6 +41,11 @@ discarded too; clean obsolete outputs from the prior configuration explicitly if
 
 Source-asset emission waits for every JavaScript write to finish before reporting its first failure,
 so a later removal cannot race with a write left running by the failed build.
+Generation failures are logged and reject the run after started work finishes. Every input in an active
+batch is recorded as pending before output mutation, including newly added inputs, and failures remain
+retryable after watch flags reset or Heft restarts. Successful runs preserve normal declaration caching.
+Cache updates use a temporary sibling file and atomic rename so a failed final save retains pending
+history. Source watching is registered before cache reset/write operations can fail.
 
 ## Setup
 

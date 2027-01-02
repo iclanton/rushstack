@@ -2,6 +2,7 @@
 // See LICENSE in the project root for license information.
 
 import * as path from 'node:path';
+import { promises as fs } from 'node:fs';
 
 import type {
   GlobFn,
@@ -442,15 +443,78 @@ describe('Static asset incremental generation', () => {
       generatedTsFolders: [`${OUTPUT_RELATIVE_FOLDER}/new-declarations`]
     });
     setSnapshot([]);
+    watchGlobAsync.mockClear();
     const failure: Error = new Error('Cache reset failed');
     jest.spyOn(FileSystem, 'writeFileAsync').mockRejectedValueOnce(failure);
     await expect(generator.runIncrementalAsync(runOptions())).rejects.toBe(failure);
+    expect(watchGlobAsync).toHaveBeenCalledTimes(1);
     await generator.runIncrementalAsync(runOptions());
     await expect(snapshotAsync(files)).resolves.toEqual(before);
     const cache: { fileVersions: [string, string][] } = await JsonFile.loadAsync(
       `${OUTPUT_FOLDER}/task/static-assets.json`
     );
     expect(cache.fileVersions).toEqual([]);
+  });
+
+  it.each([false, true])(
+    'retries failed cached emission after watch flags reset (restart=%s)',
+    async (restart) => {
+      const generator: IStaticAssetTypingsGenerator = await createGeneratorAsync();
+      await generator.runIncrementalAsync(runOptions());
+      version = 'v2';
+      const failure: Error = new Error('Cached emission failed');
+      emit.mockImplementationOnce(async () => {
+        await FileSystem.writeFileAsync(outputFiles(INPUT)[2], 'partial output');
+        throw failure;
+      });
+      setSnapshot([INPUT], true);
+      await expect(generator.runIncrementalAsync(runOptions())).rejects.toThrow(failure.message);
+      const nextGenerator: IStaticAssetTypingsGenerator = restart ? await createGeneratorAsync() : generator;
+      setSnapshot([INPUT]);
+      await nextGenerator.runIncrementalAsync(runOptions());
+      await expect(FileSystem.readFileAsync(outputFiles(INPUT)[2])).resolves.toBe('v2');
+      await expect(FileSystem.readFileAsync(outputFiles(INPUT)[3])).resolves.toBe('v2');
+    }
+  );
+
+  it('retains failed new-input history so partial companions can be removed after restart', async () => {
+    const generator: IStaticAssetTypingsGenerator = await createGeneratorAsync();
+    const failure: Error = new Error('New input emission failed');
+    emit.mockImplementationOnce(async () => {
+      await FileSystem.writeFileAsync(outputFiles(INPUT)[2], 'partial companion', {
+        ensureFolderExists: true
+      });
+      throw failure;
+    });
+    await expect(generator.runIncrementalAsync(runOptions())).rejects.toThrow(failure.message);
+    const restarted: IStaticAssetTypingsGenerator = await createGeneratorAsync();
+    setSnapshot([]);
+    await restarted.runIncrementalAsync(runOptions());
+    for (const file of outputFiles(INPUT)) {
+      await expect(FileSystem.existsAsync(file)).resolves.toBe(false);
+    }
+  });
+
+  it('retries a failed declaration write instead of caching its completed companions', async () => {
+    const generator: IStaticAssetTypingsGenerator = await createGeneratorAsync();
+    const failure: Error = new Error('Declaration emission failed');
+    const writeFileAsync: typeof FileSystem.writeFileAsync = FileSystem.writeFileAsync;
+    const write: jest.SpyInstance = jest
+      .spyOn(FileSystem, 'writeFileAsync')
+      .mockImplementation(async (file, contents, options) => {
+        if (file === outputFiles(INPUT)[0]) {
+          throw failure;
+        }
+
+        await writeFileAsync(file, contents, options);
+      });
+    await expect(generator.runIncrementalAsync(runOptions())).rejects.toThrow(failure.message);
+    write.mockRestore();
+    setSnapshot([INPUT]);
+    await (await createGeneratorAsync()).runIncrementalAsync(runOptions());
+    for (const file of outputFiles(INPUT)) {
+      await expect(FileSystem.existsAsync(file)).resolves.toBe(true);
+    }
   });
 
   it('drains source JavaScript writes before reporting failure and deleting the input', async () => {
@@ -543,7 +607,7 @@ describe('Static asset incremental generation', () => {
       expect(errors).not.toHaveBeenCalled();
       release();
       await completed;
-      await operation;
+      await expect(operation).rejects.toThrow(failure.message);
       expect(errors).toHaveBeenCalledWith(expect.stringContaining(failure.message));
       write.mockRestore();
 
@@ -557,6 +621,32 @@ describe('Static asset incremental generation', () => {
       await completed;
       await observed;
       write.mockRestore();
+    }
+  });
+
+  it('retains pending input history when the final atomic cache replacement fails', async () => {
+    const generator: IStaticAssetTypingsGenerator = await createGeneratorAsync();
+    await generator.runIncrementalAsync(runOptions());
+    const failure: Error = new Error('Final cache replacement failed');
+    const renameAsync: typeof fs.rename = fs.rename;
+    const rename: jest.SpyInstance = jest
+      .spyOn(fs, 'rename')
+      .mockImplementationOnce(renameAsync)
+      .mockRejectedValueOnce(failure);
+    version = 'v2';
+    setSnapshot([INPUT], true);
+    await expect(generator.runIncrementalAsync(runOptions())).rejects.toBe(failure);
+    rename.mockRestore();
+    const cache: { fileVersions: [string, string][] } = await JsonFile.loadAsync(
+      `${OUTPUT_FOLDER}/task/static-assets.json`
+    );
+    expect(new Map(cache.fileVersions).get(INPUT)).toBeFalsy();
+    emit.mockClear();
+    setSnapshot([INPUT]);
+    await (await createGeneratorAsync()).runIncrementalAsync(runOptions());
+    expect(emit).toHaveBeenCalledTimes(1);
+    for (const file of outputFiles(INPUT)) {
+      await expect(FileSystem.existsAsync(file)).resolves.toBe(true);
     }
   });
 });

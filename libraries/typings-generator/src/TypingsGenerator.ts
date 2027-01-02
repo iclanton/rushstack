@@ -32,6 +32,21 @@ export interface IGeneratedTypings {
 }
 
 /**
+ * Options for explicitly supplied typings generation batches.
+ *
+ * @public
+ */
+export interface ITypingsGeneratorGenerateOptions {
+  /**
+   * Log generation errors and reject after every started input has finished.
+   * The rejection is an `AggregateError` containing input paths and original causes.
+   *
+   * @defaultValue false
+   */
+  throwOnError?: boolean;
+}
+
+/**
  * @public
  */
 export interface ITypingsGeneratorBaseOptions {
@@ -288,8 +303,11 @@ export class TypingsGenerator<TFileContents = string> {
    * Uses the same reading, parsing, dependency reprocessing and error logging as
    * {@link TypingsGenerator.generateTypingsAsync}. It does not infer or handle removed inputs.
    */
-  public async generateTypingsForFilesAsync(relativeFilePaths: readonly string[]): Promise<void> {
-    await this.#reprocessFilesAsync(relativeFilePaths, true);
+  public async generateTypingsForFilesAsync(
+    relativeFilePaths: readonly string[],
+    options: ITypingsGeneratorGenerateOptions = {}
+  ): Promise<void> {
+    await this.#reprocessFilesAsync(relativeFilePaths, true, !!options.throwOnError);
   }
 
   public async runWatcherAsync(): Promise<void> {
@@ -403,7 +421,11 @@ export class TypingsGenerator<TFileContents = string> {
     return [...typingsFilePaths, ...mapFilePaths, ...(additionalPaths ?? [])];
   }
 
-  async #reprocessFilesAsync(relativePaths: Iterable<string>, checkFilePaths: boolean): Promise<void> {
+  async #reprocessFilesAsync(
+    relativePaths: Iterable<string>,
+    checkFilePaths: boolean,
+    throwOnError: boolean = false
+  ): Promise<void> {
     // Build a queue of resolved paths
     const toProcess: Set<string> = new Set();
     for (const rawPath of relativePaths) {
@@ -427,21 +449,43 @@ export class TypingsGenerator<TFileContents = string> {
       }
     }
 
+    const errors: Error[] = [];
     // Map back to the relative paths so that the information is available
     await Async.forEachAsync(
       toProcess,
       async (resolvedPath: string) => {
         const relativePath: string | undefined = this.#relativePaths.get(resolvedPath);
-        if (!relativePath) {
-          throw new Error(`Missing relative path for file ${resolvedPath}`);
+        try {
+          if (!relativePath) {
+            throw new Error(`Missing relative path for file ${resolvedPath}`);
+          }
+
+          await this.#parseFileAndGenerateTypingsAsync(relativePath, resolvedPath, throwOnError);
+        } catch (error) {
+          if (!throwOnError) {
+            throw error;
+          }
+
+          errors.push(
+            new Error(
+              `Failed to generate typings for "${relativePath ?? resolvedPath}": ${error instanceof Error ? error.message : String(error)}`,
+              { cause: error }
+            )
+          );
         }
-        await this.#parseFileAndGenerateTypingsAsync(relativePath, resolvedPath);
       },
       { concurrency: 20 }
     );
+    if (errors.length > 0) {
+      throw new AggregateError(errors, errors.map((error) => error.message).join('\n'));
+    }
   }
 
-  async #parseFileAndGenerateTypingsAsync(relativePath: string, resolvedPath: string): Promise<void> {
+  async #parseFileAndGenerateTypingsAsync(
+    relativePath: string,
+    resolvedPath: string,
+    throwOnError: boolean = false
+  ): Promise<void> {
     // Clear registered dependencies prior to reprocessing.
     this.#clearDependencies(resolvedPath);
 
@@ -503,6 +547,9 @@ export class TypingsGenerator<TFileContents = string> {
       this.terminal.writeError(
         `Error occurred parsing and generating typings for file "${resolvedPath}": ${e}`
       );
+      if (throwOnError) {
+        throw e;
+      }
     }
   }
 

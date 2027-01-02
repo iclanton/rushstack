@@ -2,6 +2,7 @@
 // See LICENSE in the project root for license information.
 
 import { createHash } from 'node:crypto';
+import { rename } from 'node:fs/promises';
 
 import type {
   HeftConfiguration,
@@ -237,28 +238,31 @@ export async function createTypingsGeneratorAsync(
     terminal.writeVerboseLine(`Failed to read cache file: ${e}`);
   }
 
-  return {
-    async runIncrementalAsync(runOptions: IRunGeneratorOptions): Promise<void> {
-      if (cacheNeedsReset) {
-        if (!cacheResetPromise) {
-          cacheResetPromise = saveFileVersionsAsync(cacheFilePath, fileVersions, pluginVersion).catch(
-            (error: unknown) => {
-              cacheResetPromise = undefined;
-              throw error;
-            }
-          );
-        }
-
-        await cacheResetPromise;
+  async function resetCacheAsync(): Promise<void> {
+    if (cacheNeedsReset) {
+      if (!cacheResetPromise) {
+        cacheResetPromise = saveFileVersionsAsync(cacheFilePath, fileVersions, pluginVersion).catch(
+          (error: unknown) => {
+            cacheResetPromise = undefined;
+            throw error;
+          }
+        );
       }
 
+      await cacheResetPromise;
+    }
+  }
+
+  return {
+    async runIncrementalAsync(runOptions: IRunGeneratorOptions): Promise<void> {
       await runTypingsGeneratorIncrementalAsync(
         taskSession,
         typingsGenerator,
         cacheFilePath,
         fileVersions,
         runOptions,
-        pluginVersion
+        pluginVersion,
+        resetCacheAsync
       );
     }
   };
@@ -274,6 +278,7 @@ export async function createTypingsGeneratorAsync(
  * @param fileVersions - The map of current file versions.
  * @param heftRunOptions - The task options from Heft.
  * @param pluginVersion - The plugin and resolved input/output configuration identity.
+ * @param resetCacheAsync - Resets incompatible history after source watching has been registered.
  * @returns A promise that resolves when the typings generator has finished processing.
  */
 async function runTypingsGeneratorIncrementalAsync(
@@ -282,11 +287,10 @@ async function runTypingsGeneratorIncrementalAsync(
   cacheFilePath: string,
   fileVersions: Map<string, string>,
   heftRunOptions: IRunGeneratorOptions,
-  pluginVersion: string
+  pluginVersion: string,
+  resetCacheAsync: () => Promise<void>
 ): Promise<void> {
   const { terminal } = taskSession.logger;
-
-  const originalFileVersions: ReadonlyMap<string, string> = new Map(fileVersions);
 
   const globOptions: IGlobOptions = {
     cwd: typingsGenerator.sourceFolderPath,
@@ -320,42 +324,34 @@ async function runTypingsGeneratorIncrementalAsync(
     }
   }
 
-  if (changedRelativeFilePaths.length === 0 && deletedRelativeFilePaths.length === 0) {
-    return;
-  }
+  const pendingInputPaths: string[] = [...deletedRelativeFilePaths, ...changedRelativeFilePaths];
+  try {
+    await resetCacheAsync();
+    if (pendingInputPaths.length === 0) {
+      return;
+    }
 
-  terminal.writeLine('Processing static assets...');
-  if (deletedRelativeFilePaths.length > 0) {
-    // Keep removals and unprocessed edits retryable if cache persistence or deletion fails.
-    for (const relativeFilePath of [...deletedRelativeFilePaths, ...changedRelativeFilePaths]) {
+    terminal.writeLine('Processing static assets...');
+    const pendingVersions: Map<string, string> = new Map(fileVersions);
+    for (const relativeFilePath of pendingInputPaths) {
+      pendingVersions.set(relativeFilePath, '');
+    }
+    await saveFileVersionsAsync(cacheFilePath, pendingVersions, pluginVersion);
+
+    await typingsGenerator.deleteTypingsAsync(deletedRelativeFilePaths);
+    for (const relativeFilePath of deletedRelativeFilePaths) {
+      fileVersions.delete(relativeFilePath);
+    }
+
+    await typingsGenerator.generateTypingsForFilesAsync(changedRelativeFilePaths, { throwOnError: true });
+    await saveFileVersionsAsync(cacheFilePath, fileVersions, pluginVersion);
+    terminal.writeLine('Finished processing static assets.');
+  } catch (error) {
+    for (const relativeFilePath of pendingInputPaths) {
       fileVersions.set(relativeFilePath, '');
     }
-
-    await saveFileVersionsAsync(cacheFilePath, fileVersions, pluginVersion);
+    throw error;
   }
-
-  await typingsGenerator.deleteTypingsAsync(deletedRelativeFilePaths);
-  for (const relativeFilePath of deletedRelativeFilePaths) {
-    fileVersions.delete(relativeFilePath);
-  }
-
-  if (deletedRelativeFilePaths.length > 0) {
-    for (const relativeFilePath of changedRelativeFilePaths) {
-      const oldVersion: string | undefined = originalFileVersions.get(relativeFilePath);
-      if (oldVersion === undefined) {
-        fileVersions.delete(relativeFilePath);
-      } else {
-        fileVersions.set(relativeFilePath, oldVersion);
-      }
-    }
-  }
-
-  await typingsGenerator.generateTypingsForFilesAsync(changedRelativeFilePaths);
-
-  if (hasChanges(fileVersions, originalFileVersions)) {
-    await saveFileVersionsAsync(cacheFilePath, fileVersions, pluginVersion);
-  }
-  terminal.writeLine('Finished processing static assets.');
 }
 
 async function saveFileVersionsAsync(
@@ -369,7 +365,9 @@ async function saveFileVersionsAsync(
     fileVersions: fileVersionsArray,
     pluginVersion
   };
-  await FileSystem.writeFileAsync(cacheFilePath, JSON.stringify(buildFile), { ensureFolderExists: true });
+  const temporaryPath: string = `${cacheFilePath}.tmp`;
+  await FileSystem.writeFileAsync(temporaryPath, JSON.stringify(buildFile), { ensureFolderExists: true });
+  await rename(temporaryPath, cacheFilePath);
 }
 
 /**

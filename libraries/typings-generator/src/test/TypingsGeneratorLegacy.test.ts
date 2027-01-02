@@ -4,6 +4,7 @@
 import * as path from 'node:path';
 
 import { FileSystem, Path } from '@rushstack/node-core-library';
+import { StringBufferTerminalProvider, Terminal } from '@rushstack/terminal';
 
 import { TypingsGenerator } from '../TypingsGenerator';
 
@@ -129,5 +130,80 @@ describe('TypingsGenerator batch behavior', () => {
       generator.generateTypingsForFilesAsync([INPUT, `${SOURCE_FOLDER}/${INPUT}`])
     ).rejects.toThrow('must be relative');
     expect(parse).not.toHaveBeenCalled();
+  });
+
+  it('keeps logged parser failures non-rejecting by default', async () => {
+    const terminal: Terminal = new Terminal(new StringBufferTerminalProvider());
+    const logs: jest.SpyInstance = jest.spyOn(terminal, 'writeError');
+    const generator: TypingsGenerator = new TypingsGenerator({
+      srcFolder: SOURCE_FOLDER,
+      generatedTsFolder: OUTPUT_FOLDER,
+      fileExtensions: ['.asset'],
+      terminal,
+      parseAndGenerateTypings: () => {
+        throw new Error('Parser failed');
+      }
+    });
+    await expect(generator.generateTypingsForFilesAsync([INPUT])).resolves.toBeUndefined();
+    expect(logs).toHaveBeenCalledWith(expect.stringContaining('Parser failed'));
+  });
+
+  it('logs and rejects opt-in errors only after sibling inputs finish', async () => {
+    let release!: () => void;
+    let notifyStarted!: () => void;
+    const gate: Promise<void> = new Promise((resolve) => {
+      release = resolve;
+    });
+    const started: Promise<void> = new Promise((resolve) => {
+      notifyStarted = resolve;
+    });
+    const terminal: Terminal = new Terminal(new StringBufferTerminalProvider());
+    const logs: jest.SpyInstance = jest.spyOn(terminal, 'writeError');
+    const failure: Error = new Error('Parser failed');
+    const generator: TypingsGenerator<false> = new TypingsGenerator<false>({
+      srcFolder: SOURCE_FOLDER,
+      generatedTsFolder: OUTPUT_FOLDER,
+      fileExtensions: ['.asset'],
+      readFile: (): false => false,
+      terminal,
+      // eslint-disable-next-line @typescript-eslint/naming-convention
+      parseAndGenerateTypings: async (contents: false, file: string, input: string) => {
+        if (input === INPUT) {
+          await started;
+          throw failure;
+        }
+        notifyStarted();
+        await gate;
+        return 'export {};';
+      }
+    });
+    const operation: Promise<void> = generator.generateTypingsForFilesAsync([INPUT, 'sibling.asset'], {
+      throwOnError: true
+    });
+    let finished: boolean = false;
+    const observed: Promise<void> = operation.then(
+      () => {
+        finished = true;
+      },
+      () => {
+        finished = true;
+      }
+    );
+    try {
+      await started;
+      await new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+      expect(finished).toBe(false);
+      release();
+      await expect(operation).rejects.toMatchObject({
+        errors: [expect.objectContaining({ cause: failure, message: expect.stringContaining(INPUT) })]
+      });
+      expect(logs).toHaveBeenCalledWith(expect.stringContaining(failure.message));
+      await expect(FileSystem.existsAsync(`${OUTPUT_FOLDER}/sibling.asset.d.ts`)).resolves.toBe(true);
+    } finally {
+      release();
+      await observed;
+    }
   });
 });

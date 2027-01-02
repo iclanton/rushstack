@@ -142,6 +142,15 @@ Paths are relative to `srcFolder`, and registered consumers are reprocessed as w
 batch method. Reading, parsing and error logging are unchanged. This method does not handle deletions.
 The existing `generateTypingsAsync([])` full-scan behavior is preserved for compatibility.
 
+Hosts that need to detect generation failures can opt into rejection while retaining terminal logging:
+
+```TypeScript
+await generator.generateTypingsForFilesAsync(changedInputPaths, { throwOnError: true });
+```
+
+With this option, all started inputs finish before an `AggregateError` is thrown with their input paths
+and original error causes. Default generation and standalone-watcher error behavior are unchanged.
+
 `runWatcherAsync()` owns a standalone watcher and removes enumerated outputs when it observes an unlink.
 Change bursts are processed after a 100 ms debounce. Output-enumeration and deletion failures during
 unlink cleanup are logged to the configured terminal instead of escaping as unhandled listener rejections.

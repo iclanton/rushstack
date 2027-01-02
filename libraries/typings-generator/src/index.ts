@@ -14,6 +14,7 @@ export { type ISourcePosition, type IDeclarationMapping, serializeDeclarationMap
 export {
   type ReadFile,
   type IGeneratedTypings,
+  type ITypingsGeneratorGenerateOptions,
   type ITypingsGeneratorBaseOptions,
   type ITypingsGeneratorOptionsWithoutReadFile,
   type ITypingsGeneratorOptions,
